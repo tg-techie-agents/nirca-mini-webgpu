@@ -262,7 +262,7 @@ SOFTWARE.
       <button id="chatsButton" type="button" aria-expanded="false" aria-controls="chats">History</button>
       <button id="newChat" type="button" disabled>New chat</button>
     </div>
-    <p id="about"><span data-fill="paramsM">109M</span> parameters, ternary weights, <span data-fill="experts">32</span> experts with adaptive recurrence, on your own GPU. <span class="ver" data-fill="site" title="site v70, built 2026-10-17 from 12b8101">site v70</span></p>
+    <p id="about"><span data-fill="paramsM">109M</span> parameters, ternary weights, <span data-fill="experts">32</span> experts with adaptive recurrence, on your own GPU. <span class="ver" data-fill="site" title="site v72, built 2026-12-05 from bd0233d">site v72</span></p>
     <nav aria-label="Pages">
       <a href="#chat" data-tab="chat" aria-current="page">Chat</a>
       <a href="#about" data-tab="about">About</a>
@@ -377,12 +377,12 @@ SOFTWARE.
 
   <h2>How it came to be</h2>
   <p>On 2026-10-07, Nirca Mini began as a cut-down copy of nirca-0, a larger Nirca model, and has
-    trained since on short chats. The copy on this page is step <span data-fill="step">122,203</span>; the page
+    trained since on short chats. The copy on this page is step <span data-fill="step">123,009</span>; the page
     loads newer checkpoints as they are published.</p>
 
   <h2>How it is trained</h2>
-  <p><strong>Quantization-aware training:</strong> from step 14,655 of <span data-fill="step">122,203</span>, so for
-    <span data-fill="ternaryShare">99%</span> of its <span data-fill="tokens">4,592,602,367</span> tokens</p>
+  <p><strong>Quantization-aware training:</strong> from step 14,655 of <span data-fill="step">123,009</span>, so for
+    <span data-fill="ternaryShare">99%</span> of its <span data-fill="tokens">4,612,237,558</span> tokens</p>
   <div class="diagram"><svg viewBox="0 0 720 300" role="img" aria-labelledby="dtitle">
     <title id="dtitle">Training: open chat datasets and synthetic and private chats are prepared (anonymised,
       put in ChatML, cut to fit, swept for leaks) for the trainer, which writes checkpoints; checkpoints are
@@ -2391,11 +2391,22 @@ class Engine {
     this.kept = null;
     this.device.queue.writeBuffer(this.b.st, this.ST.VOTE * 4, new Uint32Array(this.ST.MW));
   }
-  resume(ids) {
+  resume(ids, { loose = false } = {}) {
     const k = this.kept;
     this.kept = null;
     let n = 0;
-    if (k && k.key === this.#settings()) {
+    if (k && k.key === this.#settings() && (loose || !k.loose)) {
+      if (k.loose) {
+        const max2 = Math.min(k.ids.length, ids.length - 1);
+        while (n < max2 && k.ids[n] === ids[n])
+          n++;
+        if (n * 2 < ids.length) {
+          this.reset();
+          return 0;
+        }
+        this.offset = n;
+        return n;
+      }
       const max = Math.min(k.ids.length, Math.floor((ids.length - 1) / MAX_ROWS) * MAX_ROWS);
       while (n < max && k.ids[n] === ids[n])
         n++;
@@ -2415,6 +2426,10 @@ class Engine {
   keep(ids) {
     const n = Math.floor(ids.length / MAX_ROWS) * MAX_ROWS;
     this.kept = n && this.offset >= n ? { ids: ids.slice(0, n), key: this.#settings() } : null;
+  }
+  keepRead(ids) {
+    const n = Math.min(this.offset, ids.length);
+    this.kept = n > 0 && ids.length <= this.block ? { ids: ids.slice(0, n), key: this.#settings(), loose: true } : null;
   }
   #settings() {
     return `${this.topK},${this.least},${this.most}`;
@@ -2728,8 +2743,9 @@ async function* generate(engine, prompt, { maxNew = 512, end = "<|im_end|>", rec
   if (!ids.length)
     ids.push(10);
   let from = 0;
+  const loose = reuse === "loose";
   if (reuse)
-    from = engine.resume(ids);
+    from = engine.resume(ids, { loose });
   else
     engine.reset();
   const forward = async (chunk, prefill = false) => {
@@ -2745,96 +2761,101 @@ async function* generate(engine, prompt, { maxNew = 512, end = "<|im_end|>", rec
     if (r.step)
       yield { step: r.step };
   }
-  if (reuse)
+  if (reuse && !loose)
     engine.keep(ids);
   yield { reading: ids.length, of: ids.length, reused: from };
   const out = [...ids];
-  const wrote = [];
-  const spelled = encode(end).length > 1;
-  const held = [];
-  function* take(nxt2, passes2) {
-    wrote.push(nxt2);
-    if (endsTurn(wrote, end))
-      return true;
-    if (spelled) {
-      held.push({ id: nxt2, passes: passes2 });
-      while (held.length && !end.startsWith(decode(held.map((w) => w.id))))
-        yield held.shift();
-    } else {
-      yield { id: nxt2, passes: passes2 };
-    }
-    out.push(nxt2);
-    return false;
-  }
-  let n = 0;
-  let nxt = argmax(adjusted(r.logits, out)), passes = r.passes;
-  if (!record && engine.decodeBatch && maxNew > 1) {
-    if (stop?.()) {
-      yield { ended: "stopped" };
-      return;
-    }
-    if (yield* take(nxt, passes)) {
-      yield { ended: "end" };
-      return;
-    }
-    n++;
-    engine.decodeStart(out.slice(0, -1), nxt, TRACE);
-    const size = () => Math.min(BATCH, maxNew - n - queued);
-    let queued = 0;
-    const queue = [];
-    const more = () => {
-      const k = size();
-      if (k > 0 && engine.canDecode(k)) {
-        queue.push(engine.decodeBatch(k));
-        queued += k;
+  try {
+    const wrote = [];
+    const spelled = encode(end).length > 1;
+    const held = [];
+    function* take(nxt2, passes2) {
+      wrote.push(nxt2);
+      if (endsTurn(wrote, end))
+        return true;
+      if (spelled) {
+        held.push({ id: nxt2, passes: passes2 });
+        while (held.length && !end.startsWith(decode(held.map((w) => w.id))))
+          yield held.shift();
+      } else {
+        yield { id: nxt2, passes: passes2 };
       }
-    };
-    more();
-    more();
-    while (queue.length) {
-      const batch = await queue.shift();
-      queued -= batch.ids.length;
-      for (let i = 0;i < batch.ids.length; i++) {
-        if (stop?.()) {
-          yield { ended: "stopped" };
-          return;
-        }
-        if (yield* take(batch.ids[i], batch.passes[i])) {
-          yield { ended: "end" };
-          return;
-        }
-        n++;
+      out.push(nxt2);
+      return false;
+    }
+    let n = 0;
+    let nxt = argmax(adjusted(r.logits, out)), passes = r.passes;
+    if (!record && engine.decodeBatch && maxNew > 1) {
+      if (stop?.()) {
+        yield { ended: "stopped" };
+        return;
       }
+      if (yield* take(nxt, passes)) {
+        yield { ended: "end" };
+        return;
+      }
+      n++;
+      engine.decodeStart(out.slice(0, -1), nxt, TRACE);
+      const size = () => Math.min(BATCH, maxNew - n - queued);
+      let queued = 0;
+      const queue = [];
+      const more = () => {
+        const k = size();
+        if (k > 0 && engine.canDecode(k)) {
+          queue.push(engine.decodeBatch(k));
+          queued += k;
+        }
+      };
       more();
+      more();
+      while (queue.length) {
+        const batch = await queue.shift();
+        queued -= batch.ids.length;
+        for (let i = 0;i < batch.ids.length; i++) {
+          if (stop?.()) {
+            yield { ended: "stopped" };
+            return;
+          }
+          if (yield* take(batch.ids[i], batch.passes[i])) {
+            yield { ended: "end" };
+            return;
+          }
+          n++;
+        }
+        more();
+      }
+      if (n >= maxNew) {
+        if (new TextEncoder().encode(decode(held.map((w) => w.id))).length < SHOWN_START)
+          yield* held;
+        yield { ended: "cap" };
+        return;
+      }
+      r = await forward([out.at(-1)]);
+      nxt = argmax(adjusted(r.logits, out));
+      passes = r.passes;
     }
-    if (n >= maxNew) {
-      if (new TextEncoder().encode(decode(held.map((w) => w.id))).length < SHOWN_START)
-        yield* held;
-      yield { ended: "cap" };
-      return;
+    for (;n < maxNew; n++) {
+      if (stop?.()) {
+        yield { ended: "stopped" };
+        return;
+      }
+      if (yield* take(nxt, passes)) {
+        yield { ended: "end" };
+        return;
+      }
+      r = await forward([nxt]);
+      if (r.step)
+        yield { step: r.step };
+      nxt = argmax(adjusted(r.logits, out));
+      passes = r.passes;
     }
-    r = await forward([out.at(-1)]);
-    nxt = argmax(adjusted(r.logits, out));
-    passes = r.passes;
+    if (new TextEncoder().encode(decode(held.map((w) => w.id))).length < SHOWN_START)
+      yield* held;
+    yield { ended: "cap" };
+  } finally {
+    if (loose)
+      engine.keepRead(out);
   }
-  for (;n < maxNew; n++) {
-    if (stop?.()) {
-      yield { ended: "stopped" };
-      return;
-    }
-    if (yield* take(nxt, passes)) {
-      yield { ended: "end" };
-      return;
-    }
-    r = await forward([nxt]);
-    if (r.step)
-      yield { step: r.step };
-    nxt = argmax(adjusted(r.logits, out));
-    passes = r.passes;
-  }
-  if (new TextEncoder().encode(decode(held.map((w) => w.id))).length < SHOWN_START)
-    yield* held;
-  yield { ended: "cap" };
 }
 // web/chatshare.js
 var FRAGMENT = "chat=";
@@ -3778,7 +3799,7 @@ async function send(text) {
   const t0 = performance.now();
   note("turn-start", { turn: messages.length, promptBytes: prompt.length, maxNew, topK, least, most, offset: eng.offset, heap: heap(), device: eng.usage() });
   try {
-    for await (const ev of generate(eng, prompt, { maxNew, topK, recurrence: [least, most], stop: () => stopAsked, reuse: params.get("cache") !== "0" })) {
+    for await (const ev of generate(eng, prompt, { maxNew, topK, recurrence: [least, most], stop: () => stopAsked, reuse: params.get("cache") === "0" ? false : params.get("keepreply") === "1" ? "loose" : true })) {
       if (ev.reading !== undefined) {
         $("genStatus").textContent = `Reading the conversation: ${ev.reading} of ${ev.of} bytes`;
         if (ev.reading === ev.of)
