@@ -262,7 +262,7 @@ SOFTWARE.
       <button id="chatsButton" type="button" aria-expanded="false" aria-controls="chats">History</button>
       <button id="newChat" type="button" disabled>New chat</button>
     </div>
-    <p id="about"><span data-fill="paramsM">109M</span> parameters, ternary weights, <span data-fill="experts">32</span> experts with adaptive recurrence, on your own GPU. <span class="ver" data-fill="site" title="site v74, built 2026-12-05 from 31c180a">site v74</span></p>
+    <p id="about"><span data-fill="paramsM">109M</span> parameters, ternary weights, <span data-fill="experts">32</span> experts with adaptive recurrence, on your own GPU. <span class="ver" data-fill="site" title="site v75, built 2026-12-05 from d39be1c">site v75</span></p>
     <nav aria-label="Pages">
       <a href="#chat" data-tab="chat" aria-current="page">Chat</a>
       <a href="#about" data-tab="about">About</a>
@@ -3799,7 +3799,7 @@ async function send(text) {
   const t0 = performance.now();
   note("turn-start", { turn: messages.length, promptBytes: prompt.length, maxNew, topK, least, most, offset: eng.offset, heap: heap(), device: eng.usage() });
   try {
-    for await (const ev of generate(eng, prompt, { maxNew, topK, recurrence: [least, most], stop: () => stopAsked, reuse: params.get("cache") === "0" ? false : "loose" })) {
+    for await (const ev of generate(eng, prompt, { maxNew, topK, recurrence: [least, most], stop: () => stopAsked, reuse: "loose" })) {
       if (ev.reading !== undefined) {
         $("genStatus").textContent = `Reading the conversation: ${ev.reading} of ${ev.of} bytes`;
         if (ev.reading === ev.of)
